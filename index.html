@@ -266,9 +266,9 @@
 
     <!-- メインステータス -->
     <div class="status-card">
-        <div id="statusBadge" class="status-badge badge-taking">服用期</div>
-        <div class="day-count" id="dayCountDisplay">0 <span>日目</span></div>
-        <div class="sub-info" id="subInfoDisplay">今日も忘れずに服用しましょう</div>
+        <div id="statusBadge" class="status-badge badge-taking">同期中</div>
+        <div class="day-count" id="dayCountDisplay">—</div>
+        <div class="sub-info" id="subInfoDisplay">記録を読み込んでいます</div>
     </div>
 
     <!-- アクションボタン -->
@@ -337,7 +337,7 @@
         const LIFF_ID = '2012058647-cxs5YpF6';
 
         let appData = { records: {} };
-        let currentViewDate = new Date();
+        let currentViewDate = parseDate(getTodayStr());
         let writeQueue = Promise.resolve();
 
         function showLoading(show) {
@@ -371,7 +371,7 @@
         }
 
         function getTodayStr() {
-            return formatDate(new Date());
+            return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Tokyo' }).format(new Date());
         }
 
         function normalizeRecord(value) {
@@ -430,6 +430,9 @@
                 return true;
             } catch (err) {
                 console.error('スプレッドシート取得失敗:', err);
+                document.getElementById('statusBadge').textContent='同期できませんでした';
+                document.getElementById('dayCountDisplay').textContent='—';
+                document.getElementById('subInfoDisplay').textContent='通信状態を確認して再読み込みしてください。';
                 return false;
             } finally {
                 showLoading(false);
@@ -447,6 +450,7 @@
                 headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                 body: JSON.stringify(payload)
             });
+            if (!result.ok && !result.success) throw new Error('保存失敗');
             await syncFromSheet();
         }
 
@@ -461,7 +465,7 @@
                         bleeding: record.bleeding
                     });
                 } catch (err) {
-                    console.error('記録保存失敗:', err);
+                    alert('保存を確認できません。再読み込みしてください。');
                 } finally {
                     showLoading(false);
                 }
@@ -474,7 +478,7 @@
                 try {
                     await sendWrite({ action: 'saveBatchRecords', recordsArray });
                 } catch (err) {
-                    console.error('一括保存失敗:', err);
+                    alert('一括保存を確認できません。再読み込みしてください。');
                 } finally {
                     showLoading(false);
                 }
@@ -489,19 +493,36 @@
             return keys.length ? keys[keys.length - 1] : null;
         }
 
-        function calculateStreak() {
-            const latestStr = getLatestMedicationDate();
-            if (!latestStr || appData.records[latestStr].medication !== 'taken') return 0;
-
-            let streak = 0;
-            let date = parseDate(latestStr);
-            while (date) {
-                const record = appData.records[formatDate(date)];
-                if (!record || record.medication !== 'taken') break;
-                streak++;
-                date = addDays(date, -1);
+        function statusForDay(records,today,offset){
+            let doses=0, last=null, gaps=false, expected=today;
+            for(const day of Object.keys(records).sort().reverse()){
+                const kind=records[day]?.medication;
+                if(day>today||!kind) continue;
+                if(!last) last=day;
+                if(kind==='resting') break;
+                if(doses && day!==expected) gaps=true;
+                doses++;
+                expected=offset(day,-1);
             }
-            return streak;
+            const yesterday=offset(today,-1);
+            const missing=Boolean(last && last<yesterday);
+            let restDays=0;
+            for(let cursor=last;cursor && records[cursor]?.medication==='resting';cursor=offset(cursor,-1)) restDays++;
+            const recorded=last===today;
+            if(missing) return {doses,gaps:true,badge:'未入力あり',label:(restDays?'休薬 '+restDays:'服薬 '+doses)+'日目',note:'最終記録は'+last+'です。LINEの確認に回答するか、カレンダーで未入力日を確認してください。'};
+            if(recorded && restDays) return {doses,gaps,badge:'休薬中',label:'休薬 '+restDays+'日目',note:restDays>=4?'今夜のLINEで明日の再開予定を確認します。通常の休薬は4日間です。延長については処方医・薬剤師に確認してください。':'4日目の夜にLINEで再開予定を確認します。実際の記録と違う場合はカレンダーで訂正してください。'};
+            if(!recorded && ((restDays>0 && restDays<4)||(doses===120&&!gaps))) return {doses,gaps,badge:'休薬予定',label:'休薬 '+(restDays+1)+'日目',note:'本日分はまだ未記録です。朝の自動更新後に再読み込みしてください。'};
+            if(!recorded && doses>=120) return {doses,gaps:true,badge:'記録の確認',label:'服薬 '+doses+'日目',note:'休薬日と未入力日をカレンダーで確認してください。'};
+            const n=doses+(recorded?0:1);
+            return {doses,gaps,badge:recorded?'服薬済み':'本日未入力',label:'服薬 '+n+'日目',note:gaps?'途中に未入力日があります。服薬を記録した日だけを数えています。':restDays>=4?'再開した場合は、服薬後に記録してください。休薬を延長した場合は、朝の自動更新後に記録をご確認ください。':doses===120?'120日分の服薬を記録しました。明日から4日間の休薬予定です。':recorded?'今日の服薬を記録しました。':'服薬後に記録してください。'};
+        }
+
+        function viewToday() {
+            return statusForDay(appData.records, getTodayStr(), (day,n) => formatDate(addDays(parseDate(day), n)));
+        }
+
+        function calculateStreak() {
+            return viewToday().doses;
         }
 
         function calculateBleedStreak() {
@@ -526,9 +547,7 @@
             if (!isTodayRecordedAsTaken()) return;
 
             if (streak >= 24 && bleedStreak >= 3) {
-                if (confirm('3日連続の出血と24日以上の連続服用記録があります。休薬記録を今日から4日間登録しますか？')) {
-                    apply4DaysRest(new Date());
-                }
+                alert('3日連続の出血を記録しました。処方医の指示を確認してください。');
             } else if (bleedStreak >= 3 && streak < 24) {
                 alert('3日連続の出血が記録されています。服薬の継続・休薬は、処方医の指示に従ってください。');
             }
@@ -594,7 +613,7 @@
                 return;
             }
             if (confirm('今日から4日間を休薬として記録しますか？')) {
-                apply4DaysRest(new Date());
+                apply4DaysRest(parseDate(getTodayStr()));
             }
         }
 
@@ -605,6 +624,10 @@
             for (let i = 0; i < 4; i++) {
                 const dateStr = formatDate(date);
                 const current = normalizeRecord(appData.records[dateStr]);
+                if (current.medication === 'taken') {
+                    alert('服薬済みの日と重なっています。カレンダーで実績を確認してください。');
+                    return;
+                }
                 batchArray.push({
                     date: dateStr,
                     medication: 'resting',
@@ -651,27 +674,14 @@
             const streak = calculateStreak();
             const bleedStreak = calculateBleedStreak();
 
-            if (statusBadge) {
-                if (todayRecord.medication === 'resting') {
-                    statusBadge.textContent = '休薬期（4日間）';
-                    statusBadge.className = 'status-badge badge-resting';
-                } else {
-                    statusBadge.textContent = '服用期';
-                    statusBadge.className = 'status-badge badge-taking';
-                }
-            }
-
-            if (dayCountDisplay) {
-                if (todayRecord.medication === 'resting') {
-                    dayCountDisplay.innerHTML = `休薬中`;
-                } else {
-                    dayCountDisplay.innerHTML = `${streak} <span>日目</span>`;
-                }
-            }
+            const view = viewToday();
+            statusBadge.textContent = view.badge;
+            statusBadge.className = 'status-badge ' + (view.badge.startsWith('休薬') ? 'badge-resting' : 'badge-taking');
+            dayCountDisplay.textContent = view.label;
 
             if (takeBtn) {
                 takeBtn.textContent = todayRecord.medication === 'taken'
-                    ? '✓ 本日の服薬完了'
+                    ? '✓ 服薬済み（タップで解除）'
                     : '💊 今日の服薬を記録する';
                 takeBtn.className = todayRecord.medication === 'taken' ? 'btn btn-take done' : 'btn btn-take';
             }
@@ -687,19 +697,8 @@
                 restBtn.style.display = (streak >= 24 || todayRecord.bleeding) ? 'block' : 'none';
             }
 
-            if (subInfoDisplay) {
-                if (todayRecord.medication === 'resting') {
-                    subInfoDisplay.textContent = '4日間の休薬が終わったら翌日から服用を再開してください。';
-                } else if (streak >= 120) {
-                    subInfoDisplay.textContent = '120日達成！明日から4日間の休薬に入りましょう。';
-                } else if (streak >= 24 && bleedStreak >= 3) {
-                    subInfoDisplay.textContent = '🩸 3日連続の出血を確認しました。4日間の休薬をおすすめします。';
-                } else if (streak >= 24) {
-                    subInfoDisplay.textContent = '24日経過しました。出血があれば4日間休薬可能です。';
-                } else {
-                    subInfoDisplay.textContent = `最低連続服用の24日まであと ${Math.max(0, 24 - streak)} 日`;
-                }
-            }
+            subInfoDisplay.textContent = view.note;
+            if (streak >= 24 && bleedStreak >= 3) subInfoDisplay.textContent += ' 出血が続いています。処方医の指示をご確認ください。';
             renderCalendar();
         }
 
@@ -727,7 +726,7 @@
             let target120DateStr = null;
             const latestDateStr = getLatestMedicationDate();
             const streak = calculateStreak();
-            if (latestDateStr && streak > 0 && appData.records[latestDateStr]?.medication === 'taken') {
+            if (!viewToday().gaps && latestDateStr && streak > 0 && streak < 120 && appData.records[latestDateStr]?.medication === 'taken') {
                 const targetDate = addDays(parseDate(latestDateStr), 120 - streak);
                 if (targetDate.getMonth() === month && targetDate.getFullYear() === year) {
                     target120DateStr = formatDate(targetDate);
@@ -758,7 +757,9 @@
 
         function initApp() {
             initDateInputs();
-            updateUI();
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden) enqueueWrite(() => syncFromSheet());
+            });
 
             if (typeof liff !== 'undefined' && LIFF_ID) {
                 liff.init({ liffId: LIFF_ID })

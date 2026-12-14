@@ -254,6 +254,10 @@
         .legend-item { display: flex; align-items: center; gap: 4px; }
         .dot { width: 10px; height: 10px; border-radius: 50%; }
         .guide-text { font-size: 0.8rem; color: var(--text-sub); text-align: center; margin-top: 12px; }
+        body:not(.verified) .action-group, body:not(.verified) .card {display:none}
+        #gate {text-align:center; margin:16px auto; line-height:1.8; overflow-wrap:anywhere}
+        #gate button {margin:12px auto;background:#087f52;color:white;cursor:pointer;border:0;border-radius:12px;padding:12px 22px;font-size:16px}
+        #gate strong {display:block;letter-spacing:1px;font: bold 19px monospace}
     </style>
 </head>
 <body>
@@ -271,6 +275,7 @@
         <div class="sub-info" id="subInfoDisplay">記録を読み込んでいます</div>
     </div>
 
+    <section id="gate" role="status"><div id="gateText"></div><strong id="pairCode"></strong><button id="retry" onclick="location.reload()">再読み込み</button></section>
     <!-- アクションボタン -->
     <div class="action-group">
         <button id="takeBtn" class="btn btn-take" onclick="toggleTodayTake()">
@@ -418,21 +423,43 @@
             return data;
         }
 
+        function blockScreen(note, code='') {
+            document.body.classList.remove('verified');
+            appData.records={};
+            document.getElementById('calendarGrid').replaceChildren();
+            document.getElementById('gate').hidden=false;
+            document.getElementById('gateText').textContent=note;
+            document.getElementById('pairCode').textContent=code;
+            document.getElementById('statusBadge').textContent='本人確認';
+            document.getElementById('dayCountDisplay').textContent='—';
+            document.getElementById('subInfoDisplay').textContent='承認されたLINEアカウントだけが利用できます。';
+        }
+        async function authorized(payload) {
+            if(!liff.isLoggedIn())throw Error('login');
+            const idToken=liff.getIDToken(), accessToken=liff.getAccessToken();
+            const result=await requestJson(GAS_API_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({...payload,idToken,accessToken})});
+            if(result.error){
+                const notes={pending:'初回登録の確認番号です。管理者にこの番号を伝え、承認後に再読み込みしてください。',forbidden:'このLINEアカウントには閲覧権限がありません。',login:'LINEで開き直してください。認証できない場合は管理者にご連絡ください。'};
+                blockScreen(notes[result.error]||'認証できませんでした。',result.code||'');
+                return null;
+            }
+            return result;
+        }
         async function syncFromSheet() {
             showLoading(true);
             try {
-                const data = await requestJson(GAS_API_URL);
+                const data = await authorized({action:'getRecords'});
+                if(!data)return false;
                 if (!data || !data.records || typeof data.records !== 'object') {
                     throw new Error('取得データに records がありません。');
                 }
                 appData.records = normalizeRecords(data.records);
+                document.body.classList.add('verified');
+                document.getElementById('gate').hidden=true;
                 updateUI();
                 return true;
             } catch (err) {
-                console.error('スプレッドシート取得失敗:', err);
-                document.getElementById('statusBadge').textContent='同期できませんでした';
-                document.getElementById('dayCountDisplay').textContent='—';
-                document.getElementById('subInfoDisplay').textContent='通信状態を確認して再読み込みしてください。';
+                blockScreen('同期できませんでした。LINEで開き直してください。');
                 return false;
             } finally {
                 showLoading(false);
@@ -445,11 +472,8 @@
         }
 
         async function sendWrite(payload) {
-            const result = await requestJson(GAS_API_URL, {
-                method: 'POST',
-                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                body: JSON.stringify(payload)
-            });
+            const result = await authorized(payload);
+            if(!result)return;
             if (!result.ok && !result.success) throw new Error('保存失敗');
             await syncFromSheet();
         }
@@ -755,22 +779,18 @@
             }
         }
 
-        function initApp() {
+        async function initApp() {
             initDateInputs();
-            document.addEventListener('visibilitychange', () => {
-                if (!document.hidden) enqueueWrite(() => syncFromSheet());
-            });
-
-            if (typeof liff !== 'undefined' && LIFF_ID) {
-                liff.init({ liffId: LIFF_ID })
-                    .then(() => syncFromSheet())
-                    .catch(err => {
-                        console.error('LIFF初期化失敗:', err);
-                        syncFromSheet();
-                    });
-            } else {
-                syncFromSheet();
-            }
+            try {
+                await liff.init({liffId: LIFF_ID});
+                if(!liff.isLoggedIn()){
+                    blockScreen('利用するLINEアカウントでログインしてください。');
+                    const btn=document.getElementById('retry');
+                    btn.textContent='LINEでログイン';btn.onclick=()=>liff.login();return;
+                }
+                await syncFromSheet();
+                document.addEventListener('visibilitychange',()=>{if(!document.hidden)enqueueWrite(syncFromSheet)});
+            } catch(err){blockScreen('LINEの初期化に失敗しました。LINEから開き直してください。')}
         }
 
         if (document.readyState === 'loading') {
